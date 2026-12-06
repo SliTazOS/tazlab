@@ -359,6 +359,7 @@ Commands:
     umount [env]    Unmount the chroot
     cook [env] <p>  Cook a package inside the chroot (root)
     run [env] <cmd> Run an arbitrary command inside the chroot
+                    (cook and run exit with the status of the command)
     update-chroot [e]Update all packages inside the chroot (tazpkg upgrade)
     sync [env][src] rsync <src>/packages into <env>/packages + set tazpkg mirror
                     (src defaults to the arch used by setup --build)
@@ -767,7 +768,9 @@ cmd_enter() {
 	# Chroots set up before the prompt was added: give them the profile now.
 	[ -f "$CHROOT/root/.profile" ] || _write_profile "$CHROOT/root/.profile"
 	in_chroot 'HOME=/root; export HOME; cd "$HOME"; exec /bin/sh -l'
+	rc=$?
 	cmd_umount
+	return $rc
 }
 
 # Resolve a user name to a numeric UID from the *host* /etc/passwd. The chroot
@@ -864,28 +867,38 @@ cmd_enter_user() {
 		|| die "user '$user' not in chroot. Run: tazlab setup-user $ARCH $user"
 	cmd_mount
 	in_chroot "exec su - $user"
+	rc=$?
 	cmd_umount
+	return $rc
 }
 
+# cook, run and update-chroot exit with the status of what ran in the
+# chroot, not of the umount, so scripts can test them (set -e, &&, ||).
 cmd_cook() {
 	[ -n "$1" ] || die "usage: tazlab cook <pkg>"
 	cmd_mount
 	in_chroot "cook $1"
+	rc=$?
 	cmd_umount
+	return $rc
 }
 
 cmd_run() {
 	[ -n "$1" ] || die "usage: tazlab run <command>"
 	cmd_mount
 	in_chroot "$*"
+	rc=$?
 	cmd_umount
+	return $rc
 }
 
 cmd_update_chroot() {
 	cmd_mount
 	msg "Updating chroot packages..."
 	in_chroot "tazpkg recharge && tazpkg upgrade"
+	rc=$?
 	cmd_umount
+	[ $rc -eq 0 ] || die "chroot update failed (status $rc)"
 	success "Chroot updated."
 }
 
