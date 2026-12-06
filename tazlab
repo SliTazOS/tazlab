@@ -112,6 +112,10 @@ ISO_URL=$(eval echo "\$ISO_URL_${_arch_var}")
 : ${QEMU_SMP:=2}
 : ${QEMU_ARGS:=-net nic -net user}
 
+# Envs `bootstrap` never touches, even with a .throwaway marker in them:
+# the two built-in archs. Add your own real envs in tazlab.conf.
+: ${BOOTSTRAP_DENY:=i486 x86_64}
+
 # Use a UTS namespace so the in-chroot `hostname slitaz` doesn't rename the
 # host. SliTaz's busybox may lack the unshare applet - then we skip it.
 command -v unshare >/dev/null 2>&1 && UNSHARE="unshare -u" || UNSHARE=""
@@ -361,6 +365,9 @@ Commands:
     run [env] <cmd> Run an arbitrary command inside the chroot
                     (cook and run exit with the status of the command)
     update-chroot [e]Update all packages inside the chroot (tazpkg upgrade)
+    bootstrap <env> [--plan] [--from=STEP]
+                    Rebuild the toolchain in a throwaway env (needs a
+                    <env>/.throwaway file; never: $BOOTSTRAP_DENY)
     sync [env][src] rsync <src>/packages into <env>/packages + set tazpkg mirror
                     (src defaults to the arch used by setup --build)
     nuke [env]      Wipe chroot+packages+cache+log for an environment (wok kept)
@@ -1016,6 +1023,403 @@ cmd_status() {
 	fi
 }
 
+# --- Toolchain bootstrap ----------------------------------------------
+#
+# Rebuild the SliTaz toolchain in a THROWAWAY env: binutils and gcc once on
+# the old glibc, then linux-api-headers and glibc with them, then binutils
+# and gcc again so cc1, ld and libc are all built by the new gcc and linked
+# with the new glibc. Each package is cooked, checked, installed in the env
+# with spk-add, then a program is compiled and run. Stops at the first
+# failure. Never copies a package out of the env: adopting the result is a
+# human decision. cook and spk-add run inside the chroot only.
+
+BS_STEPS="binutils-pass1 gcc-pass1 linux-api-headers glibc binutils-final gcc-final tests"
+
+# gcc packages cooked from the gcc build tree (receipts with WANTED="gcc").
+# Checked against the wok at start: a new split must be added here.
+BS_GCC_SPLITS="gcc-lib-base gcc-lib-math libatomic libgomp libobjc libgfortran gfortran"
+
+# Print a line, and keep it in the run log once there is one.
+_bs_say() {
+	echo "$*"
+	[ -n "$BS_LOG" ] && echo "$*" >> "$BS_LOG"
+	return 0
+}
+
+# Stop the run: which step, why, where to look, how to resume. The EXIT
+# trap unmounts the env and drops the lock.
+_bs_fail() {
+	_bs_say ""
+	_bs_say "FAILED at step $BS_NUM ($BS_NAME): $*"
+	[ -n "$BS_COOKLOG" ] && _bs_say "Cook log : $BS_COOKLOG"
+	_bs_say "Run log  : $BS_LOG"
+	_bs_say "Resume   : sudo tazlab bootstrap $ARCH --from=$BS_NUM"
+	exit 1
+}
+
+# Run a shell snippet as root in the mounted env, all output to the run
+# log and to last.out (the hello checks read it). Returns the status of
+# the snippet: a pipe would give the one of tee, so it goes through a file.
+_bs_run() {
+	if [ -n "$BS_PLAN" ]; then
+		echo "    [$ARCH] $1"
+		return 0
+	fi
+	echo "+ [$ARCH] $1" >> "$BS_LOG"
+	{ in_chroot "$1" < /dev/null 2>&1; echo $? > "$BS_STATE/rc"; } |
+		tee "$BS_STATE/last.out" >> "$BS_LOG"
+	return "$(cat "$BS_STATE/rc")"
+}
+
+# Show a check in the plan.
+_bs_check() {
+	[ -n "$BS_PLAN" ] && echo "    check: $*"
+	return 0
+}
+
+# Newest file of <pkg> cooked since the step started (cook replaces the
+# file: an old one from a previous build does not count). find -prune
+# instead of -maxdepth: POSIX.
+_bs_newpkg() {
+	find "$PACKAGES/." ! -name . -prune -name "$1-[0-9]*.tazpkg" \
+		-newer "$BS_STAMP" | sed -n 1p
+}
+
+# Fresh build tree, then cook. COOK_KEEP_TREE=1 keeps source/ and install/
+# after the cook: the WANTED splits then pack from THIS build instead of
+# re-cooking gcc once per split, and in the first pass a split cannot
+# re-cook gcc with the full configure behind our back. Options go after
+# the name: gcc reads --first-pass from libtaz's last parsed option.
+_bs_cook() {
+	pkg="$1"; shift
+	BS_COOKLOG="$LOG/$pkg.log"
+	_bs_say "  cook $pkg${*:+ $*}"
+	_bs_run "cook $pkg --clean" || _bs_fail "cook $pkg --clean failed"
+	_bs_run "COOK_KEEP_TREE=1 cook $pkg${*:+ $*}" || _bs_fail "cook $pkg failed"
+}
+
+# A WANTED split: packs from the parent tree left by _bs_cook.
+_bs_split() {
+	BS_COOKLOG="$LOG/$1.log"
+	_bs_say "  cook $1 (split)"
+	_bs_run "COOK_KEEP_TREE=1 cook $1" || _bs_fail "cook $1 failed"
+}
+
+# A zero status is not enough: cook may skip a split, or leave an old
+# package in place. The package must be out of cache/broken and its file
+# newer than the step stamp.
+_bs_cooked() {
+	_bs_check "$1 not in cache/broken, packages/$1-<version>*.tazpkg newer than the step start"
+	[ -n "$BS_PLAN" ] && return 0
+	grep -qx "$1" "$CACHE/broken" 2>/dev/null &&
+		_bs_fail "$1 is listed in $CACHE/broken"
+	f=$(_bs_newpkg "$1")
+	[ -n "$f" ] || _bs_fail "no new package file for $1 in $PACKAGES"
+	echo "${f##*/}" >> "$BS_STATE/produced"
+	_bs_say "    ok: ${f##*/}"
+}
+
+# gcc.log must show which configure ran: --first-pass reaches the receipt
+# only by a side effect of libtaz.sh, so prove it.
+_bs_gcc_pass() {
+	_bs_check "$LOG/gcc.log contains 'configure GCC for: $1'"
+	[ -n "$BS_PLAN" ] && return 0
+	grep -q "configure GCC for: $1" "$LOG/gcc.log" ||
+		_bs_fail "gcc.log does not say 'configure GCC for: $1'"
+}
+
+# Install this step's packages in the given order with spk-add
+# --local-repo --forced: packages and deps come from the env's own
+# packages/ only (a missing dep fails instead of coming from the mirror),
+# reinstalled even at the same version. A name prefixed with ? is
+# installed only if the env already has it (nscd, charmaps...).
+_bs_install() {
+	cmd=""
+	for p in "$@"; do
+		case "$p" in
+			\?*) p="${p#?}"; opt=yes ;;
+			*)   opt="" ;;
+		esac
+		if [ -n "$BS_PLAN" ]; then
+			f="$p-<version>.tazpkg"
+		else
+			f=$(_bs_newpkg "$p")
+			[ -n "$f" ] || _bs_fail "nothing to install for $p"
+			f="${f##*/}"
+		fi
+		one="spk-add /home/slitaz/packages/$f --local-repo=/home/slitaz/packages --forced"
+		[ -n "$opt" ] &&
+			one="{ [ ! -d /var/lib/tazpkg/installed/$p ] || $one; }"
+		cmd="${cmd:+$cmd && }$one"
+	done
+	_bs_say "  install: $*"
+	BS_COOKLOG=""
+	_bs_run "$cmd" || _bs_fail "spk-add failed (see the run log)"
+}
+
+# Compile and run a program in the env. The status says it ran; the token
+# says it is our program that ran.
+_bs_hello() {
+	_bs_check "$1 $2 runs and prints '$3'"
+	_bs_run "cd /home/slitaz/cache/toolchain-bootstrap && rm -f a.out && $1 $2 -o a.out && ./a.out" ||
+		_bs_fail "$1 could not build or run $2"
+	[ -n "$BS_PLAN" ] && return 0
+	grep -q "^$3\$" "$BS_STATE/last.out" || _bs_fail "$2 did not print '$3'"
+	_bs_say "    ok: $1 $2"
+}
+
+_bs_binutils_pass1() {
+	# New binutils first, so gcc pass 1 assembles and links with it.
+	_bs_cook binutils
+	_bs_cooked binutils
+	_bs_install binutils
+	_bs_hello gcc hello.c "tb-hello-c ok"
+}
+
+_bs_gcc_pass1() {
+	# C/C++ only gcc on the old glibc, enough to build glibc. Keep
+	# --first-pass LAST: it reaches the receipt through the libtaz.sh
+	# option loop ($opt), not through compile_rules arguments.
+	_bs_cook gcc --first-pass
+	_bs_cooked gcc
+	_bs_gcc_pass "toolchain first pass"
+	_bs_split gcc-lib-base
+	_bs_cooked gcc-lib-base
+	# The split must not have re-cooked gcc with the full configure.
+	_bs_gcc_pass "toolchain first pass"
+	_bs_install gcc-lib-base gcc
+	_bs_hello gcc hello.c "tb-hello-c ok"
+}
+
+_bs_linux_api_headers() {
+	# glibc is configured against the kernel headers it will run on.
+	_bs_cook linux-api-headers
+	_bs_cooked linux-api-headers
+	_bs_install linux-api-headers
+	_bs_hello gcc hello.c "tb-hello-c ok"
+}
+
+_bs_glibc() {
+	# One cook packs all of SPLIT (v2 receipt). glibc-base goes in first:
+	# every other package of the set runs on it.
+	_bs_cook glibc
+	for p in glibc $BS_GLIBC_SPLIT; do
+		_bs_cooked "$p"
+	done
+	extra=""
+	for p in $BS_GLIBC_SPLIT; do
+		case " glibc-base glibc-locale glibc-dev " in
+			*" $p "*) ;;
+			*) extra="$extra ?$p" ;;
+		esac
+	done
+	_bs_install glibc-base glibc-locale glibc-dev glibc $extra
+	_bs_hello gcc hello.c "tb-hello-c ok"
+}
+
+_bs_binutils_final() {
+	# binutils again: now linked with the new glibc, built by the new gcc.
+	_bs_cook binutils
+	_bs_cooked binutils
+	_bs_install binutils
+	_bs_hello gcc hello.c "tb-hello-c ok"
+}
+
+_bs_gcc_final() {
+	# Full gcc (c,c++,objc,fortran) on the new glibc, then every split
+	# from that same tree. Runtime libs first, gcc, then fortran.
+	_bs_cook gcc
+	_bs_cooked gcc
+	_bs_gcc_pass "final/full build"
+	for p in $BS_GCC_SPLITS; do
+		_bs_split "$p"
+		_bs_cooked "$p"
+	done
+	_bs_gcc_pass "final/full build"
+	_bs_install gcc-lib-base gcc-lib-math libatomic libgomp libobjc gcc \
+		libgfortran gfortran
+	_bs_hello gcc hello.c "tb-hello-c ok"
+}
+
+_bs_tests() {
+	BS_COOKLOG=""
+	_bs_hello gcc hello.c "tb-hello-c ok"
+	_bs_hello g++ hello.cc "tb-hello-cxx ok"
+	_bs_hello gfortran hello.f90 "tb-hello-fortran ok"
+
+	# Every GCC line in .comment must name the new version: cc1 and ld
+	# built by the new gcc, libc too. An old version means a step did not
+	# really rebuild or install what it claims.
+	_bs_check "readelf -p .comment of cc1, ld, libc.so.6: GCC lines all name $BS_GCC_VERSION"
+	_bs_run 'rc=0; for f in $(gcc -print-prog-name=cc1) /usr/bin/ld /lib/libc.so.6; do
+	echo "== $f"; c=$(readelf -p .comment "$f" | grep "GCC:"); echo "$c";
+	[ -n "$c" ] || rc=1; echo "$c" | grep -v -F "'"$BS_GCC_VERSION"'" | grep -q . && rc=1;
+	done; [ $rc = 0 ]' || _bs_fail ".comment check failed (old GCC in cc1, ld or libc?)"
+	[ -z "$BS_PLAN" ] && _bs_say "    ok: cc1, ld, libc.so.6 built by GCC $BS_GCC_VERSION"
+
+	_bs_check "print versions (gcc, ld, libc, kernel headers)"
+	_bs_run 'gcc --version | sed -n 1p; ld --version | sed -n 1p;
+	/lib/libc.so.6 | sed -n 1p;
+	sed -n "s/^VERSION=/linux-api-headers /p" /var/lib/tazpkg/installed/linux-api-headers/receipt' ||
+		_bs_fail "could not read the versions"
+	[ -z "$BS_PLAN" ] && grep -E '^(gcc|GNU ld|GNU C Library|linux-api-headers)' \
+		"$BS_STATE/last.out" > "$BS_STATE/versions"
+	return 0
+}
+
+# Refuse anything that is not plainly a throwaway env of this SLITAZ_HOME.
+# Runs before sudo, and again as root.
+_bs_guards() {
+	case "$ARCH" in
+		""|*/*|.*|*' '*) die "invalid env name: $ARCH" ;;
+	esac
+	for n in $BOOTSTRAP_DENY; do
+		[ "$ARCH" = "$n" ] && die "refused: '$n' is never a throwaway env (BOOTSTRAP_DENY)"
+	done
+	BS_DIR="$SLITAZ_HOME/$ARCH"
+	[ -d "$BS_DIR" ] || die "no such env: $BS_DIR"
+	# A symlink can make a harmless name point at a real env, or at one of
+	# its dirs: compare the resolved paths too. Bind mounts are not seen.
+	for d in "" /chroot /chroot.base /wok /packages /log /cache; do
+		[ -e "$BS_DIR$d" ] || continue
+		real=$(cd -P "$BS_DIR$d" && pwd -P) || die "cannot resolve $BS_DIR$d"
+		for n in $BOOTSTRAP_DENY; do
+			[ -d "$SLITAZ_HOME/$n" ] || continue
+			deny=$(cd -P "$SLITAZ_HOME/$n" && pwd -P)
+			case "$real/" in
+				"$deny/"*) die "refused: $BS_DIR$d resolves into $SLITAZ_HOME/$n" ;;
+			esac
+		done
+	done
+	# The owner marks the env as disposable. Without it nothing runs, not
+	# even --plan: a plan is only meaningful for an env we may break.
+	real=$(cd -P "$BS_DIR" && pwd -P)
+	[ -f "$real/.throwaway" ] ||
+		die "refused: $real is not marked throwaway (no $real/.throwaway)"
+	# A plain chroot, or an overlay one: cmd_mount mounts chroot.base.
+	[ -d "$CHROOT/bin" ] || [ -d "$BS_DIR/chroot.base/bin" ] ||
+		die "no chroot in $BS_DIR (chroot/bin or chroot.base/bin)"
+	for d in "$WOK" "$PACKAGES" "$LOG" "$CACHE"; do
+		[ -d "$d" ] || die "missing $d"
+	done
+	for p in binutils gcc linux-api-headers glibc $BS_GCC_SPLITS; do
+		[ -f "$WOK/$p/receipt" ] || die "missing receipt: $WOK/$p/receipt"
+	done
+	# The split list must match the wok, or a split would be left behind
+	# (old version, built by the old gcc).
+	wok_splits=$(cd "$WOK" && grep -l '^WANTED="gcc"' */receipt |
+		sed 's|/receipt$||' | sort | tr '\n' ' ')
+	our_splits=$(echo $BS_GCC_SPLITS | tr ' ' '\n' | sort | tr '\n' ' ')
+	[ "$wok_splits" = "$our_splits" ] ||
+		die "gcc splits in wok ($wok_splits) differ from tazlab's ($our_splits)"
+	# glibc is a v2 receipt: one cook packs every package of its SPLIT.
+	BS_GLIBC_SPLIT=$(sed -n 's/^SPLIT="\(.*\)"/\1/p' "$WOK/glibc/receipt")
+	[ -n "$BS_GLIBC_SPLIT" ] || die "no SPLIT in $WOK/glibc/receipt"
+	BS_GCC_VERSION=$(sed -n 's/^VERSION="\(.*\)"/\1/p' "$WOK/gcc/receipt")
+	[ -n "$BS_GCC_VERSION" ] || die "no VERSION in $WOK/gcc/receipt"
+}
+
+_bs_cleanup() {
+	cmd_umount
+	rmdir "$BS_STATE/lock" 2>/dev/null
+}
+
+cmd_bootstrap() {
+	BS_PLAN="" BS_FROM=1 BS_LOG="" BS_COOKLOG="" ARCH=""
+	for a in "$@"; do
+		case "$a" in
+			--plan)   BS_PLAN=yes ;;
+			--from=*) BS_FROM="${a#--from=}" ;;
+			-*)       die "unknown bootstrap option: $a" ;;
+			*)        [ -z "$ARCH" ] || die "one env only"; ARCH="$a" ;;
+		esac
+	done
+	[ -n "$ARCH" ] || die "usage: tazlab bootstrap <env> [--plan] [--from=STEP]"
+	recalc_paths
+	_bs_guards
+
+	# --from: a step number or a step name.
+	n=0
+	for s in $BS_STEPS; do
+		n=$((n + 1))
+		[ "$BS_FROM" = "$s" ] && BS_FROM=$n
+	done
+	case "$BS_FROM" in
+		""|*[!0-9]*) die "invalid --from: $BS_FROM (see --plan)" ;;
+	esac
+	[ "$BS_FROM" -ge 1 ] && [ "$BS_FROM" -le $n ] ||
+		die "invalid --from: $BS_FROM (steps 1-$n, see --plan)"
+
+	# Stamps, test sources and lock live in cache/, bind-mounted in the env
+	# as /home/slitaz/cache: the hello programs are built from there.
+	BS_STATE="$CACHE/toolchain-bootstrap"
+	if [ -z "$BS_PLAN" ]; then
+		need_root bootstrap "$@"
+		chroot_in_use && die "a process is running in $CHROOT - exit it first"
+		mkdir -p "$BS_STATE" || die "cannot create $BS_STATE"
+		# One run at a time on an env: two cooks share one wok and chroot.
+		mkdir "$BS_STATE/lock" 2>/dev/null ||
+			die "another run holds $BS_STATE/lock (remove it if that run is dead)"
+		trap _bs_cleanup EXIT
+		trap '_bs_say "Interrupted at step $BS_NUM, resume: --from=$BS_NUM"; exit 130' INT TERM HUP
+		BS_LOG="$BS_DIR/toolchain-bootstrap-$(date +%Y%m%d-%H%M%S).log"
+		: > "$BS_LOG" || die "cannot write $BS_LOG"
+		[ "$BS_FROM" -eq 1 ] && : > "$BS_STATE/produced" && : > "$BS_STATE/times"
+		touch "$BS_STATE/produced" "$BS_STATE/times"
+		cat > "$BS_STATE/hello.c" <<'EOT'
+#include <stdio.h>
+int main(void) { puts("tb-hello-c ok"); return 0; }
+EOT
+		cat > "$BS_STATE/hello.cc" <<'EOT'
+#include <iostream>
+int main() { std::cout << "tb-hello-cxx ok" << std::endl; return 0; }
+EOT
+		cat > "$BS_STATE/hello.f90" <<'EOT'
+program hello
+  print '(a)', 'tb-hello-fortran ok'
+end program hello
+EOT
+		# Mounted once for the whole run, unmounted by the EXIT trap.
+		cmd_mount
+	fi
+
+	start=$(date +%s)
+	_bs_say "Toolchain bootstrap in $BS_DIR (gcc $BS_GCC_VERSION), from step $BS_FROM${BS_PLAN:+ - PLAN ONLY, nothing is executed}"
+	[ -n "$BS_LOG" ] && _bs_say "Run log: $BS_LOG"
+	BS_NUM=0
+	for BS_NAME in $BS_STEPS; do
+		BS_NUM=$((BS_NUM + 1))
+		[ "$BS_NUM" -lt "$BS_FROM" ] && continue
+		_bs_say ""
+		_bs_say "== Step $BS_NUM: $BS_NAME ($(date '+%Y-%m-%d %H:%M'))"
+		BS_STAMP="$BS_STATE/step-$BS_NUM.stamp"
+		[ -z "$BS_PLAN" ] && touch "$BS_STAMP"
+		t0=$(date +%s)
+		_bs_$(echo "$BS_NAME" | tr '-' '_')
+		[ -n "$BS_PLAN" ] && continue
+		grep -v "^$BS_NUM " "$BS_STATE/times" > "$BS_STATE/times.new"
+		echo "$BS_NUM $BS_NAME $(($(date +%s) - t0))" >> "$BS_STATE/times.new"
+		mv -f "$BS_STATE/times.new" "$BS_STATE/times"
+	done
+	[ -n "$BS_PLAN" ] && return 0
+
+	_bs_say ""
+	_bs_say "Summary"
+	_bs_say "======="
+	while read -r l; do _bs_say "  $l"; done < "$BS_STATE/versions"
+	_bs_say ""
+	_bs_say "Time per step (seconds):"
+	sort -n "$BS_STATE/times" | while read -r n s t; do
+		_bs_say "  $n $s: $t"
+	done
+	_bs_say "  this run: $(($(date +%s) - start))"
+	_bs_say ""
+	_bs_say "Package files produced (in $PACKAGES):"
+	sort -u "$BS_STATE/produced" | while read -r f; do _bs_say "  $f"; done
+	_bs_say ""
+	_bs_say "Nothing was copied out of $BS_DIR: adopting the result is up to you."
+}
+
 # --- Maintenance ------------------------------------------------------
 
 cmd_check() {
@@ -1099,6 +1503,7 @@ cmd_config() {
 	echo "QEMU_MEM    = $QEMU_MEM"
 	echo "QEMU_SMP    = $QEMU_SMP"
 	echo "QEMU_ARGS   = $QEMU_ARGS"
+	echo "BOOTSTRAP_DENY = $BOOTSTRAP_DENY"
 	echo "---"
 	echo "ISO_URL_i486   = $ISO_URL_i486"
 	echo "ISO_URL_x86_64 = $ISO_URL_x86_64"
@@ -1420,6 +1825,7 @@ case "$1" in
 	cook)          { [ -n "${2:-}" ] && is_env "$2" && ARCH="$2" && shift; } || true; shift; cmd_cook "$@" ;;
 	run)           { [ -n "${2:-}" ] && is_env "$2" && ARCH="$2" && shift; } || true; shift; cmd_run "$@" ;;
 	update-chroot) is_env "${2:-}" && ARCH="${2:-$ARCH}" && shift || die "unknown env: ${2:-}"; cmd_update_chroot ;;
+	bootstrap)     shift; cmd_bootstrap "$@" ;;
 	sync)          { [ -n "${2:-}" ] && is_env "$2" && ARCH="$2" && shift; } || true; shift; cmd_sync "$@" ;;
 	nuke)          is_env "${2:-}" && ARCH="${2:-$ARCH}" && shift || die "unknown env: ${2:-}"; cmd_nuke ;;
 	clone)         check_name "${2:-}" && ARCH="${2:-$ARCH}" && shift; recalc_paths; cmd_clone ;;

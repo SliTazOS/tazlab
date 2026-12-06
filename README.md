@@ -141,6 +141,20 @@ All chroot commands accept an optional `[env]` argument (`i486`, `x86_64`, or a 
 - `update-chroot [env]` - Update all packages inside the chroot (`tazpkg upgrade`).
 - `nuke [env]` - Wipe an environment (chroot, packages, cache, distro, logs). Wok kept.
 
+`cook`, `run`, `enter`, `enter-user` and `update-chroot` exit with the status of what ran in the chroot (the chroot is still unmounted), so scripts can test them: `tazlab run mylab 'make check' || echo failed`.
+
+### 🔧 Toolchain bootstrap
+- `bootstrap <env> [--plan] [--from=STEP]` - Rebuild the toolchain in a **throwaway** env, in 7 steps: binutils, gcc `--first-pass`, linux-api-headers, glibc, binutils again, gcc again with its splits, then tests (C, C++ and Fortran programs, `.comment` of cc1, ld and libc). Each package is cooked, checked (not in `cache/broken`, package file newer than the step) and installed in the env with `spk-add --local-repo --forced`. Stops at the first failure with the step, the cook log and the `--from=` to resume.
+
+```bash
+touch ~/.slitaz/tc-boot/.throwaway         # the owner marks the env as disposable
+tazlab bootstrap tc-boot --plan            # print every command, run and mount nothing
+sudo tazlab bootstrap tc-boot              # real run, log in <env>/toolchain-bootstrap-*.log
+sudo tazlab bootstrap tc-boot --from=glibc # resume (step number or name)
+```
+
+The env is mounted once for the whole run and unmounted at the end, on failure and on Ctrl-C. It must hold a `.throwaway` file, and envs named in `BOOTSTRAP_DENY` (default `i486 x86_64`) are refused, also through a symlink. Add your real envs in `tazlab.conf`, e.g. `BOOTSTRAP_DENY="i486 x86_64 mylab"`. Nothing is copied out of the env: adopting the packages is up to you. State (step stamps, lock) lives in `<env>/cache/toolchain-bootstrap/`.
+
 ### 🌐 Repositories
 - `clone [env]` - Clone the wok (per-environment) and extra repos into `~/.slitaz/`.
 - `pull [env]` - Run `hg pull -u` on cloned repositories. Without `env`, pulls every per-environment wok plus shared repos; with `env`, only that environment's wok.
